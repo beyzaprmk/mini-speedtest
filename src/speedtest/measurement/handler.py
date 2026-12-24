@@ -22,6 +22,7 @@ from speedtest.protocol.messages import (
 )
 
 logger = logging.getLogger(__name__)
+MAX_CLIENT_DELAY_MS = 5_000.0
 
 
 class MeasurementConnectionHandler:
@@ -128,16 +129,23 @@ class MeasurementConnectionHandler:
         self._sessions.touch(msg.session_id)
 
         if msg.kind == TestKind.UDP:
-            self._sessions.set_udp_window(msg.session_id, msg.probe_count)
-            self._codec.send_message(
-                conn,
-                TestReadyMessage(
-                    request_id=msg.request_id,
-                    session_id=msg.session_id,
-                    kind=TestKind.UDP,
-                    payload_bytes=0,
-                ),
+            clamped_delay_ms = min(max(float(msg.delay_ms), 0.0), MAX_CLIENT_DELAY_MS)
+            clamped_drop_prob = min(max(float(msg.drop_prob), 0.0), 100.0)
+            self._sessions.set_udp_window(
+                msg.session_id,
+                msg.probe_count,
+                drop_prob=clamped_drop_prob,
+                delay_ms=clamped_delay_ms,
+                seed=msg.seed,
             )
+            ready = TestReadyMessage(
+                request_id=msg.request_id,
+                session_id=msg.session_id,
+                kind=TestKind.UDP,
+                payload_bytes=0,
+            )
+            self._codec.send_message(conn, ready)
+
             updated = self._sessions.get(msg.session_id)
             received = updated.udp_received_probes if updated is not None else 0
             result = TestResultMessage(

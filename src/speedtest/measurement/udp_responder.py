@@ -104,13 +104,24 @@ class UdpResponder:
                 continue
             session_id, seq, echo = parsed
 
+            session = self._sessions.get(session_id)
+            if session is None or not session.udp_active:
+                continue
             if not self._sessions.record_udp_probe(session_id):
                 continue
-            if self._policy.should_drop():
+
+            effective_policy = self._policy
+            if session.udp_drop_prob is not None or session.udp_delay_ms is not None:
+                drop = self._policy.drop_prob if session.udp_drop_prob is None else session.udp_drop_prob
+                delay = self._policy.delay_ms if session.udp_delay_ms is None else session.udp_delay_ms
+                seed = session.udp_seed if session.udp_seed is not None else None
+                effective_policy = LossDelayPolicy(drop_prob=drop, delay_ms=delay, seed=seed)
+
+            if effective_policy.should_drop():
                 continue
 
             reply = self._pack_reply(session_id, seq, echo)
-            delay_s = self._policy.delay_ms / 1000.0
+            delay_s = effective_policy.delay_ms / 1000.0
             if delay_s <= 0.0:
                 self._send_reply(reply, addr, None)
                 continue

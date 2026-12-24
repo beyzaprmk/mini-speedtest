@@ -49,3 +49,18 @@ Client                    Measurement Server (TCP)
   |<-- TEST_RESULT(ok,Mbps,N) ----|
   |                               |
   |--- SESSION_CLOSE ------------>|
+
+
+## UDP Probe / Reply Timing & Semantics
+
+- **Packet format:** `UdpPacket` (`session_id`, `seq`, `kind` ∈ {`KIND_PROBE`, `KIND_REPLY`}, `echo`).
+- **Deadline rule:** For each outgoing probe `seq`, the client records `send_t = time.monotonic()` and computes `deadline = send_t + probe_timeout_ms / 1000.0`.
+- **Non-extending receive loop:** `recvfrom` timeouts are clamped to `max(0.0, deadline - time.monotonic())`. Late replies (`now > deadline`) or mismatched sequence/session packets are **not** counted as timely replies and **do not** extend `deadline`.
+- **Server-side impairment:** `LossDelayPolicy` drops packets with probability `drop_prob` (`[0.0, 100.0]`) and schedules delayed replies asynchronously via non-blocking timers (`delay_ms`, clamped/cancelled on shutdown).
+- **Derived metrics:** `loss_pct = (unsuccessful_probes / probes_sent) * 100.0`, RTT min/avg/max in milliseconds, and consecutive-sample mean absolute jitter (`|RTT[i] - RTT[i-1]|`).
+
+## Two-Host Lab Runbook (`configs/lab_two_host.json`)
+
+1. **Host A (Directory + optional Measurement):**
+   ```bash
+   PYTHONPATH=src python3 -m speedtest.directory.server --host 0.0.0.0 --port 5000
