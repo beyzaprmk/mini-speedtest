@@ -1,0 +1,11 @@
+{
+  "run_id": "local-baseline",
+  "directory_host": "127.0.0.1",
+  "directory_port": 5000,
+  "repeats": 3,
+  "scenarios": [
+    { "kind": "DOWNLOAD", "payload_bytes": 1048576, "seed": 100 },
+    { "kind": "UPLOAD", "payload_bytes": 1048576, "seed": 100 },
+    { "kind": "UDP", "probe_count": 30, "probe_timeout_ms": 500, "drop_prob": 0.0, "delay_ms": 0.0, "seed": 100 }
+  ]
+}
