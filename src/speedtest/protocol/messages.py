@@ -446,7 +446,7 @@ class ErrorMessage:
         code = self.code if isinstance(self.code, ErrorCode) else ErrorCode(str(self.code))
         object.__setattr__(self, "code", code)
         object.__setattr__(self, "message", _require_non_empty_str(self.message, "message", max_len=512))
-        _require_int(self, "version", min_val=PROTOCOL_VERSION, max_val=PROTOCOL_VERSION)
+        _require_int(self.version, "version", min_val=PROTOCOL_VERSION, max_val=PROTOCOL_VERSION)
 
     def to_payload(self) -> dict[str, Any]:
         return {"code": self.code.value, "message": self.message}

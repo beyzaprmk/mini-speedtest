@@ -58,6 +58,10 @@ class DirectoryRequestHandler:
                     code = self._classify_validation_error(str(exc))
                     self._safe_send_error(conn, "unknown", code, str(exc))
                     continue
+                except Exception:
+                    logger.exception("Unhandled error in directory connection from %s", addr)
+                    return
+
 
                 response = self._dispatch(msg)
                 self._codec.send_message(conn, response)

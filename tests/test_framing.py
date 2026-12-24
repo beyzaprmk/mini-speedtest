@@ -64,7 +64,7 @@ class FramingTests(unittest.TestCase):
         tail = b"NEXT_FRAME_BYTES"
         stream = frame + tail
         # Force 1-byte and 3-byte reads across header/body boundary.
-        chunks = [stream[i : i + 2] for i in range(0, len(frame), 2)] + [tail]
+        chunks = [stream[i : i + 2] for i in range(0, len(stream), 2)]
         sock = _ScriptedSocket(recv_chunks=chunks)
 
         out = read_frame(sock)  # type: ignore[arg-type]
