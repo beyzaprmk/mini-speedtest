@@ -18,6 +18,7 @@ from speedtest.protocol.messages import (
     ServerEndpoint,
     TestKind,
     TestRequestMessage,
+    DeregisterMessage, DirectoryAckMessage, DirectoryServersMessage, DiscoverMessage
 )
 
 
@@ -180,6 +181,50 @@ class ConcurrencyAndFailureTests(unittest.TestCase):
                 self.assertIsInstance(resp, ErrorMessage)
                 assert isinstance(resp, ErrorMessage)
                 self.assertEqual(resp.code, ErrorCode.UNKNOWN_SESSION)
+
+
+        def test_t1_explicit_deregister_per_server_and_malformed_register_rejected(self) -> None:
+            codec = JsonFrameCodec()
+
+            # 1. Malformed REGISTER frame must be rejected without mutating the registry.
+            with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as bad_sock:
+                bad_sock.settimeout(3.0)
+                bad_payload = b'{"type":"REGISTER","request_id":"bad-reg","server":{"server_id":""}}'
+                bad_sock.sendall(len(bad_payload).to_bytes(4, "big") + bad_payload)
+                bad_resp = codec.recv_message(bad_sock)
+                self.assertIsInstance(bad_resp, ErrorMessage)
+                assert isinstance(bad_resp, ErrorMessage)
+                self.assertEqual(bad_resp.code, ErrorCode.INVALID_PAYLOAD)
+
+            # 2. Explicit DEREGISTER for meas-1 leaves meas-2 discoverable.
+            with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as d1_sock:
+                d1_sock.settimeout(3.0)
+                codec.send_message(d1_sock, DeregisterMessage(request_id="dereg-1", server_id="meas-1"))
+                ack1 = codec.recv_message(d1_sock)
+                self.assertIsInstance(ack1, DirectoryAckMessage)
+
+            with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as disc_sock:
+                disc_sock.settimeout(3.0)
+                codec.send_message(disc_sock, DiscoverMessage(request_id="disc-after-1"))
+                disc1 = codec.recv_message(disc_sock)
+                self.assertIsInstance(disc1, DirectoryServersMessage)
+                assert isinstance(disc1, DirectoryServersMessage)
+                self.assertEqual([s.server_id for s in disc1.servers], ["meas-2"])
+
+            # 3. Explicit DEREGISTER for meas-2 leaves registry empty.
+            with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as d2_sock:
+                d2_sock.settimeout(3.0)
+                codec.send_message(d2_sock, DeregisterMessage(request_id="dereg-2", server_id="meas-2"))
+                ack2 = codec.recv_message(d2_sock)
+                self.assertIsInstance(ack2, DirectoryAckMessage)
+
+            with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as disc_sock:
+                disc_sock.settimeout(3.0)
+                codec.send_message(disc_sock, DiscoverMessage(request_id="disc-after-2"))
+                disc2 = codec.recv_message(disc_sock)
+                self.assertIsInstance(disc2, DirectoryServersMessage)
+                assert isinstance(disc2, DirectoryServersMessage)
+                self.assertEqual(disc2.servers, ())
 
 
 if __name__ == "__main__":
