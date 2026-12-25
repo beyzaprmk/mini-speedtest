@@ -26,20 +26,20 @@ def compute_throughput_mbps(payload_bytes: int, elapsed_s: float) -> float:
 def send_download_payload(conn: socket.socket, total_bytes: int) -> TransferResult:
     remaining = total_bytes
     sent = 0
-    start = time.monotonic()
+    start = time.perf_counter()
     try:
         while remaining > 0:
             view = memoryview(DUMMY_CHUNK)[: min(CHUNK_SIZE, remaining)]
             n = conn.send(view)
             if n == 0:
-                elapsed = time.monotonic() - start
+                elapsed = time.perf_counter() - start
                 return TransferResult(False, sent, elapsed, 0.0, "EOF during send")
             sent += n
             remaining -= n
-        elapsed = time.monotonic() - start
+        elapsed = time.perf_counter() - start
         return TransferResult(True, sent, elapsed, compute_throughput_mbps(sent, elapsed))
     except (socket.timeout, OSError) as exc:
-        elapsed = time.monotonic() - start
+        elapsed = time.perf_counter() - start
         return TransferResult(False, sent, elapsed, 0.0, f"send failed: {exc}")
 
 
@@ -54,16 +54,16 @@ def recv_upload_payload(conn: socket.socket, total_bytes: int) -> TransferResult
         while remaining > 0:
             to_read = min(CHUNK_SIZE, remaining)
             if not started:
-                start = time.monotonic()
+                start = time.perf_counter()
                 started = True
             n = conn.recv_into(view[:to_read])
             if n == 0:
-                elapsed = (time.monotonic() - start) if started else 0.0
+                elapsed = (time.perf_counter() - start) if started else 0.0
                 return TransferResult(False, received, elapsed, 0.0, "premature EOF")
             received += n
             remaining -= n
-        elapsed = time.monotonic() - start
+        elapsed = time.perf_counter() - start
         return TransferResult(True, received, elapsed, compute_throughput_mbps(received, elapsed))
     except (socket.timeout, OSError) as exc:
-        elapsed = (time.monotonic() - start) if started else 0.0
+        elapsed = (time.perf_counter() - start) if started else 0.0
         return TransferResult(False, received, elapsed, 0.0, f"receive failed: {exc}")

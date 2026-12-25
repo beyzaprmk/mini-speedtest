@@ -59,13 +59,13 @@ def run_probes(
 ) -> ProbeStats:
     """Sends probes one at a time; each has its own fixed deadline."""
     stats = ProbeStats()
-    start = time.monotonic()
+    start = time.perf_counter()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         for seq in range(count):
             _probe_once(sock, target, session_id, seq, timeout_s, stats)
             if interval_s > 0.0 and seq + 1 < count:
                 time.sleep(interval_s)
-    stats.elapsed_s = time.monotonic() - start
+    stats.elapsed_s = time.perf_counter() - start
     return stats
 
 
@@ -79,7 +79,7 @@ def _probe_once(
 ) -> None:
     packet = UdpPacket(session_id=session_id, seq=seq, kind=KIND_PROBE, echo=PROBE_ECHO).pack()
     stats.sent += 1
-    send_t = time.monotonic()
+    send_t = time.perf_counter()
     deadline = send_t + timeout_s
     try:
         sock.sendto(packet, target)
@@ -89,7 +89,7 @@ def _probe_once(
     while True:
         # Always the time left until the original deadline, so unrelated,
         # duplicate and late datagrams cannot extend it.
-        remaining = deadline - time.monotonic()
+        remaining = deadline - time.perf_counter()
         if remaining <= 0.0:
             return
         sock.settimeout(remaining)
@@ -99,7 +99,7 @@ def _probe_once(
             return
         except OSError:
             continue  # e.g. ICMP "port unreachable" on Windows; wait for the deadline
-        now = time.monotonic()
+        now = time.perf_counter()
 
         reply = UdpPacket.unpack(raw)
         if reply is None or reply.kind != KIND_REPLY or reply.session_id != session_id:

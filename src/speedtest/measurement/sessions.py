@@ -19,6 +19,7 @@ class Session:
     udp_active: bool = False
     udp_expected_probes: int = 0
     udp_received_probes: int = 0
+    udp_seen_sequences: set[int] = field(default_factory=set)
     udp_policy: LossDelayPolicy | None = None
 
     def touch(self) -> None:
@@ -62,15 +63,20 @@ class SessionStore:
             s.udp_active = True
             s.udp_expected_probes = expected_probes
             s.udp_received_probes = 0
+            s.udp_seen_sequences.clear()
             s.udp_policy = policy
             s.touch()
             return True
 
-    def record_udp_probe(self, session_id: str) -> bool:
+    def record_udp_probe(self, session_id: str, seq: int) -> bool:
+        """Accepts each expected sequence number once per UDP test."""
         with self._lock:
             s = self._sessions.get(session_id)
             if s is None or not s.udp_active:
                 return False
+            if not 0 <= seq < s.udp_expected_probes or seq in s.udp_seen_sequences:
+                return False
+            s.udp_seen_sequences.add(seq)
             s.udp_received_probes += 1
             s.touch()
             return True

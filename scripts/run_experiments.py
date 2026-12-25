@@ -61,7 +61,7 @@ def _client_process(
 
     def wait_for_others() -> None:
         barrier.wait(START_TIMEOUT_S)
-        started.append(time.monotonic())
+        started.append(time.perf_counter())
 
     try:
         barrier.wait(START_TIMEOUT_S)  # every process is up; now connect
@@ -111,7 +111,7 @@ def run_concurrent_transfers(
     records = [record for _, record in ordered]
     if clients < 2 or not all(record["ok"] for record in records):
         return records, None
-    # CLOCK_MONOTONIC is shared by all processes of one machine.
+    # perf_counter reads one system-wide clock, so processes can be compared.
     spans = [(start, start + record["elapsed_s"]) for start, record in ordered if start is not None]
     common = min(end for _, end in spans) - max(start for start, _ in spans)
     longest = max(end - start for start, end in spans)

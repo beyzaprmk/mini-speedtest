@@ -8,6 +8,7 @@ import unittest
 
 from helpers import LOCALHOST, measure, running_server
 from speedtest.client.udp_prober import run_probes
+from speedtest.measurement.sessions import SessionStore
 from speedtest.measurement.udp_responder import LossDelayPolicy
 from speedtest.net.timeouts import TimeoutConfig
 from speedtest.protocol.messages import TestKind
@@ -72,6 +73,16 @@ class SimulatedDelayTests(unittest.TestCase):
 
 
 class UdpRobustnessTests(unittest.TestCase):
+    def test_duplicate_and_out_of_range_probes_are_rejected(self) -> None:
+        sessions = SessionStore()
+        session_id = sessions.create((LOCALHOST, 1)).session_id
+        self.assertFalse(sessions.record_udp_probe(session_id, 0))  # no test active
+        for _ in range(2):  # a new test accepts the same numbers again
+            sessions.set_udp_window(session_id, 2)
+            accepted = [sessions.record_udp_probe(session_id, seq) for seq in (0, 0, 2, 1)]
+            self.assertEqual(accepted, [True, False, False, True])
+            self.assertEqual(sessions.get(session_id).udp_received_probes, 2)
+
     def test_malformed_datagrams_do_not_stop_the_responder(self) -> None:
         with running_server() as (_, endpoint):
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:

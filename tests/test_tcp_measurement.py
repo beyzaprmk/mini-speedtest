@@ -16,8 +16,10 @@ from speedtest.net.framing import write_frame
 from speedtest.net.timeouts import TimeoutConfig
 from speedtest.protocol.codec import JsonFrameCodec
 from speedtest.protocol.messages import (
+    ErrorCode,
     ServerEndpoint,
     SessionAckMessage,
+    SessionCloseMessage,
     SessionOpenMessage,
     TestKind,
     TestReadyMessage,
@@ -107,6 +109,20 @@ class TcpMeasurementTests(unittest.TestCase):
                 self.assertEqual((result.ok, result.bytes_transferred), (False, 400))
                 self.assertEqual(sock.recv(1), b"")
             self.assertTrue(measure(endpoint, TestKind.UPLOAD, payload_bytes=1000).ok)
+
+    def test_session_can_only_be_used_by_its_own_connection(self) -> None:
+        codec = JsonFrameCodec()
+        with running_server() as (_, endpoint):
+            address = (LOCALHOST, endpoint.tcp_port)
+            with socket.create_connection(address, 3.0) as owner, socket.create_connection(address, 3.0) as other:
+                codec.send_message(owner, SessionOpenMessage("open", "owner"))
+                session_id = codec.recv_message(owner).session_id
+                request = TestRequestMessage("get", session_id, TestKind.DOWNLOAD, payload_bytes=10)
+                for foreign in (request, SessionCloseMessage("close", session_id)):
+                    codec.send_message(other, foreign)
+                    self.assertEqual(codec.recv_message(other).code, ErrorCode.UNKNOWN_SESSION)
+                codec.send_message(owner, request)
+                self.assertIsInstance(codec.recv_message(owner), TestReadyMessage)
 
     def test_unreachable_server_yields_no_invented_measurements(self) -> None:
         record = measure(ServerEndpoint("dead", LOCALHOST, unused_tcp_port(), 9), TestKind.UDP)

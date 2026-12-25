@@ -148,7 +148,7 @@ class UdpResponder:
         session_id, seq, echo = parsed
 
         session = self._sessions.get(session_id)
-        if session is None or not self._sessions.record_udp_probe(session_id):
+        if session is None or not self._sessions.record_udp_probe(session_id, seq):
             return
 
         policy = session.udp_policy if session.udp_policy is not None else self._policy

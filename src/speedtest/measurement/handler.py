@@ -82,11 +82,19 @@ class MeasurementConnectionHandler:
                     continue
 
                 if isinstance(msg, SessionCloseMessage):
-                    if bound_session_id == msg.session_id:
-                        self._sessions.remove(msg.session_id)
-                        bound_session_id = None
-                    else:
-                        self._sessions.remove(msg.session_id)
+                    if bound_session_id != msg.session_id:
+                        self._codec.send_message(
+                            conn,
+                            ErrorMessage(
+                                request_id=msg.request_id,
+                                code=ErrorCode.UNKNOWN_SESSION,
+                                message=f"session is not bound to this connection: {msg.session_id}",
+                            ),
+                        )
+                        continue
+
+                    self._sessions.remove(msg.session_id)
+                    bound_session_id = None
                     self._codec.send_message(
                         conn,
                         SessionCloseMessage(request_id=msg.request_id, session_id=msg.session_id),
@@ -126,7 +134,7 @@ class MeasurementConnectionHandler:
     ) -> bool:
         """Runs one test. Returns False if the connection must be closed."""
         session = self._sessions.get(msg.session_id)
-        if session is None or (bound_session_id is not None and bound_session_id != msg.session_id):
+        if session is None or bound_session_id != msg.session_id:
             self._codec.send_message(
                 conn,
                 ErrorMessage(
