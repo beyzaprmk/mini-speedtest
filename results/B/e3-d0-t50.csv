@@ -1,0 +1,4 @@
+run_id,repeat_idx,server_id,kind,ok,bytes_transferred,elapsed_s,throughput_mbps,probes_sent,timely_replies,unsuccessful_probes,late_replies_ignored,loss_pct,rtt_min_ms,rtt_avg_ms,rtt_max_ms,jitter_ms,seed,drop_prob,delay_ms,error
+run-be62050d,0,MS1,UDP,True,2600,3.001313,0.0,100,100,0,0,0.0,17.1719,19.4937,28.7928,1.234,,0.0,0.0,
+run-be62050d,1,MS1,UDP,True,2600,3.001629,0.0,100,100,0,0,0.0,17.8805,19.4097,28.4144,1.0666,,0.0,0.0,
+run-be62050d,2,MS1,UDP,True,2600,3.020864,0.0,100,100,0,0,0.0,17.7255,19.5955,39.7396,1.4382,,0.0,0.0,

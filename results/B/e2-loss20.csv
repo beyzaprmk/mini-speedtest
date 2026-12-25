@@ -1,0 +1,4 @@
+run_id,repeat_idx,server_id,kind,ok,bytes_transferred,elapsed_s,throughput_mbps,probes_sent,timely_replies,unsuccessful_probes,late_replies_ignored,loss_pct,rtt_min_ms,rtt_avg_ms,rtt_max_ms,jitter_ms,seed,drop_prob,delay_ms,error
+run-ea2f2def,0,MS1,UDP,True,2600,12.819408,0.0,100,81,19,0,19.0,16.7295,26.5282,90.1234,12.2775,42,20.0,0.0,
+run-ea2f2def,1,MS1,UDP,True,2600,16.590572,0.0,100,76,24,1,24.0,18.0624,44.7828,180.9617,18.7064,43,20.0,0.0,
+run-ea2f2def,2,MS1,UDP,True,2600,16.55125,0.0,100,74,26,0,26.0,17.8732,30.3922,128.6048,19.1686,44,20.0,0.0,

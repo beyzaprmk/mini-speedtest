@@ -1,0 +1,7 @@
+run_id,repeat_idx,server_id,kind,ok,bytes_transferred,elapsed_s,throughput_mbps,probes_sent,timely_replies,unsuccessful_probes,late_replies_ignored,loss_pct,rtt_min_ms,rtt_avg_ms,rtt_max_ms,jitter_ms,seed,drop_prob,delay_ms,error
+run-9aa76cdf,0,MS1,DOWNLOAD,True,100000000,17.13608,46.6851,0,0,0,0,,,,,,,,,
+run-9aa76cdf,0,MS1,UPLOAD,True,100000000,16.209641,49.3533,0,0,0,0,,,,,,,,,
+run-9aa76cdf,0,MS1,UDP,True,2600,3.099586,0.0,100,100,0,0,0.0,16.4396,20.3068,29.9069,2.8608,,,,
+run-9aa76cdf,0,MS2,DOWNLOAD,True,100000000,16.589375,48.2236,0,0,0,0,,,,,,,,,
+run-9aa76cdf,0,MS2,UPLOAD,False,0,0.0,0.0,0,0,0,0,,,,,,,,,timed out
+run-9aa76cdf,0,MS2,UDP,False,0,0.0,0.0,0,0,0,0,,,,,,,,,timed out

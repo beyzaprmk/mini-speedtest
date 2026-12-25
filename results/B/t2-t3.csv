@@ -1,0 +1,4 @@
+run_id,repeat_idx,server_id,kind,ok,bytes_transferred,elapsed_s,throughput_mbps,probes_sent,timely_replies,unsuccessful_probes,late_replies_ignored,loss_pct,rtt_min_ms,rtt_avg_ms,rtt_max_ms,jitter_ms,seed,drop_prob,delay_ms,error
+run-3395fa85,0,MS1,DOWNLOAD,True,1000000,0.18587,43.0409,0,0,0,0,,,,,,,,,
+run-3395fa85,0,MS1,UPLOAD,True,1000000,0.209888,38.1156,0,0,0,0,,,,,,,,,
+run-3395fa85,0,MS1,UDP,True,2600,3.101908,0.0,100,100,0,0,0.0,16.53,20.4681,44.8029,3.1198,,0.0,0.0,

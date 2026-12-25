@@ -1,0 +1,2 @@
+run_id,repeat_idx,server_id,kind,ok,bytes_transferred,elapsed_s,throughput_mbps,probes_sent,timely_replies,unsuccessful_probes,late_replies_ignored,loss_pct,rtt_min_ms,rtt_avg_ms,rtt_max_ms,jitter_ms,seed,drop_prob,delay_ms,error
+run-59efbbef,0,MS1,UDP,True,780,1.896819,0.0,30,0,30,19,100.0,,,,,42,20.0,100.0,

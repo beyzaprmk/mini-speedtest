@@ -1,0 +1,4 @@
+run_id,repeat_idx,server_id,kind,ok,bytes_transferred,elapsed_s,throughput_mbps,probes_sent,timely_replies,unsuccessful_probes,late_replies_ignored,loss_pct,rtt_min_ms,rtt_avg_ms,rtt_max_ms,jitter_ms,seed,drop_prob,delay_ms,error
+run-b3edfd58,0,MS1,UPLOAD,True,10000000,1.851276,43.2134,0,0,0,0,,,,,,,,,
+run-b3edfd58,1,MS1,UPLOAD,True,10000000,1.893141,42.2578,0,0,0,0,,,,,,,,,
+run-b3edfd58,2,MS1,UPLOAD,True,10000000,1.903388,42.0303,0,0,0,0,,,,,,,,,
