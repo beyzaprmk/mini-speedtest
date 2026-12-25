@@ -8,6 +8,7 @@ import uuid
 
 from speedtest.measurement.tcp_transfers import recv_upload_payload, send_download_payload
 from speedtest.net.framing import recv_exact
+from speedtest.net.timeouts import TimeoutConfig
 from speedtest.protocol.codec import JsonFrameCodec
 from speedtest.protocol.messages import (
     ErrorMessage,
@@ -260,19 +261,19 @@ class MeasurementRunner:
         rtts_ms: list[float] = []
         timely = 0
         late_ignored = 0
-        start_all = time.monotonic()
+        start_all = time.perf_counter()
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_sock:
             target = (self._endpoint.host, udp_port)
             for seq in range(spec.probe_count):
                 pkt = UdpPacket(session_id=session_id, seq=seq, kind=KIND_PROBE, echo=b"probe").pack()
-                send_t = time.monotonic()
+                send_t = time.perf_counter()
                 deadline = send_t + timeout_s
                 udp_sock.sendto(pkt, target)
 
                 matched = False
                 while True:
-                    rem = deadline - time.monotonic()
+                    rem = deadline - time.perf_counter()
                     if rem <= 0.0:
                         break
                     udp_sock.settimeout(rem)
@@ -280,11 +281,11 @@ class MeasurementRunner:
                         raw, _ = udp_sock.recvfrom(4096)
                     except socket.timeout:
                         break
-                    except OSError:
-                        break
+                    except OSError as exc:
+                        raise MeasurementClientError(f"UDP receive failed: {exc}") from exc
 
                     reply = UdpPacket.unpack(raw)
-                    now = time.monotonic()
+                    now = time.perf_counter()
                     if reply is None or reply.kind != KIND_REPLY or reply.session_id != session_id:
                         continue
                     if reply.seq == seq and now <= deadline:
@@ -297,7 +298,7 @@ class MeasurementRunner:
                 if not matched and interval_s > 0.0 and seq + 1 < spec.probe_count:
                     time.sleep(min(interval_s, 0.05))
 
-        elapsed_s = time.monotonic() - start_all
+        elapsed_s = time.perf_counter() - start_all
         sent = spec.probe_count
         unsuccessful = max(0, sent - timely)
         loss_pct = (unsuccessful / sent) * 100.0 if sent > 0 else 0.0
@@ -306,19 +307,31 @@ class MeasurementRunner:
         rtt_max = max(rtts_ms) if rtts_ms else None
         jitter = _compute_jitter_ms(rtts_ms)
 
-        # Drain server's trailing TEST_RESULT if present on control channel.
-        sock.settimeout(1.0)
+        server_error: str | None = None
+        server_result_timeout_s = TimeoutConfig().control_s + 1.0
+        sock.settimeout(max(server_result_timeout_s, self._connect_timeout_s + 1.0))
         try:
-            self._codec.recv_message(sock)
-        except (OSError, ValueError):
-            pass
+            server_result = self._codec.recv_message(sock)
+            if isinstance(server_result, ErrorMessage):
+                server_error = f"[{server_result.code.value}] {server_result.message}"
+            elif not isinstance(server_result, TestResultMessage):
+                server_error = f"Unexpected UDP TEST_RESULT: {type(server_result).__name__}"
+            elif (
+                server_result.session_id != session_id
+                or server_result.kind != TestKind.UDP
+            ):
+                server_error = "UDP TEST_RESULT does not match the active session"
+            elif not server_result.ok:
+                server_error = server_result.error or "Measurement server did not complete the UDP probe window"
+        except (OSError, ValueError) as exc:
+            server_error = f"Failed to receive UDP TEST_RESULT: {exc}"
 
         return MeasurementRecord(
             run_id=spec.run_id,
             repeat_idx=spec.repeat_idx,
             server_id=self._endpoint.server_id,
             kind=TestKind.UDP.value,
-            ok=True,
+            ok=server_error is None,
             bytes_transferred=sent * 26,
             elapsed_s=elapsed_s,
             throughput_mbps=0.0,
@@ -334,4 +347,5 @@ class MeasurementRunner:
             seed=spec.seed,
             drop_prob=spec.drop_prob,
             delay_ms=spec.delay_ms,
+            error=server_error,
         )

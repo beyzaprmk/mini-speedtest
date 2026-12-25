@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
 import socket
 import threading
+import subprocess
+import sys
+import tempfile
 import time
 import unittest
 
+from speedtest.client.cli import main as client_main
+from speedtest.client.comparator import ParallelComparator
 from speedtest.client.discover import DiscoveryClient
 from speedtest.client.runner import ExperimentSpec, MeasurementRunner
 from speedtest.directory.server import DirectoryServer
@@ -15,11 +22,22 @@ from speedtest.protocol.codec import JsonFrameCodec
 from speedtest.protocol.messages import (
     ErrorCode,
     ErrorMessage,
+    SessionAckMessage,
+    SessionCloseMessage,
+    SessionOpenMessage,
+    RegisterMessage,
     ServerEndpoint,
     TestKind,
+    TestReadyMessage,
     TestRequestMessage,
-    DeregisterMessage, DirectoryAckMessage, DirectoryServersMessage, DiscoverMessage
+    TestResultMessage,
+    DeregisterMessage,
+    DirectoryAckMessage,
+    DirectoryServersMessage,
+    DiscoverMessage,
 )
+from speedtest.net.framing import recv_exact
+from scripts.run_experiments import parse_args as parse_experiment_args
 
 
 def _wait_for_ports(getter, timeout_s: float = 3.0) -> None:
@@ -32,6 +50,11 @@ def _wait_for_ports(getter, timeout_s: float = 3.0) -> None:
         elif val != 0:
             return
         time.sleep(0.02)
+
+
+class ExperimentConfigTests(unittest.TestCase):
+    def test_experiment_runner_defaults_to_100_udp_probes(self) -> None:
+        self.assertEqual(parse_experiment_args([]).probe_count, 100)
 
 
 class ConcurrencyAndFailureTests(unittest.TestCase):
@@ -66,6 +89,16 @@ class ConcurrencyAndFailureTests(unittest.TestCase):
         self.t2.start()
         _wait_for_ports(lambda: self.srv1.bound_ports)
         _wait_for_ports(lambda: self.srv2.bound_ports)
+        discovery = DiscoveryClient(("127.0.0.1", self.dir_port))
+        for _ in range(100):
+            if {endpoint.server_id for endpoint in discovery.discover()} == {"meas-1", "meas-2"}:
+                break
+            time.sleep(0.02)
+        self.assertEqual(
+            {endpoint.server_id for endpoint in discovery.discover()},
+            {"meas-1", "meas-2"},
+            "measurement servers did not register before test setup timed out",
+        )
 
     def tearDown(self) -> None:
         for srv, th in ((self.srv1, self.t1), (self.srv2, self.t2)):
@@ -117,114 +150,212 @@ class ConcurrencyAndFailureTests(unittest.TestCase):
             self.assertEqual(len(client_records), 3)
             self.assertTrue(all(r.ok for r in client_records))
             self.assertTrue(all(r.server_id == "meas-1" for r in client_records))
+            for record in client_records:
+                self.assertGreater(record.elapsed_s, 0.0)
+                if record.kind == TestKind.UDP.value:
+                    self.assertIsNotNone(record.rtt_avg_ms)
+                    self.assertGreater(record.rtt_avg_ms, 0.0)
+                else:
+                    self.assertGreater(record.throughput_mbps, 0.0)
 
     def test_t6_parallel_comparison_across_two_servers(self) -> None:
-        t1_p, u1_p = self.srv1.bound_ports
-        t2_p, u2_p = self.srv2.bound_ports
-        ep1 = ServerEndpoint(server_id="meas-1", host="127.0.0.1", tcp_port=t1_p, udp_port=u1_p)
-        ep2 = ServerEndpoint(server_id="meas-2", host="127.0.0.1", tcp_port=t2_p, udp_port=u2_p)
-
-        def _run(ep: ServerEndpoint):
-            runner = MeasurementRunner(ep, client_id="cmp", connect_timeout_s=3.0, transfer_timeout_s=5.0)
-            return runner.run_spec(
-                ExperimentSpec(
-                    run_id="t6",
-                    repeat_idx=0,
-                    server_id=ep.server_id,
-                    kind=TestKind.DOWNLOAD,
-                    payload_bytes=32768,
-                    seed=55,
-                )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out_json = Path(temp_dir) / "comparison.json"
+            out_csv = Path(temp_dir) / "comparison.csv"
+            exit_code = client_main(
+                [
+                    "--directory-host",
+                    "127.0.0.1",
+                    "--directory-port",
+                    str(self.dir_port),
+                    "--compare",
+                    "--out-json",
+                    str(out_json),
+                    "--out-csv",
+                    str(out_csv),
+                ]
             )
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(_run, ep1)
-            f2 = pool.submit(_run, ep2)
-            r1, r2 = f1.result(timeout=10), f2.result(timeout=10)
-
-        self.assertTrue(r1.ok)
-        self.assertTrue(r2.ok)
-        self.assertEqual(r1.server_id, "meas-1")
-        self.assertEqual(r2.server_id, "meas-2")
+            self.assertEqual(exit_code, 0)
+            records = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual({record["server_id"] for record in records}, {"meas-1", "meas-2"})
+            self.assertEqual(len(records), 6)
+            self.assertTrue(all(record["ok"] for record in records))
 
     def test_t7_unreachable_server_fails_bounded_while_healthy_succeeds(self) -> None:
         dead_ep = ServerEndpoint(server_id="dead", host="127.0.0.1", tcp_port=59999, udp_port=60000)
         t2_p, u2_p = self.srv2.bound_ports
         live_ep = ServerEndpoint(server_id="meas-2", host="127.0.0.1", tcp_port=t2_p, udp_port=u2_p)
 
-        dead_rec = MeasurementRunner(dead_ep, connect_timeout_s=0.3, transfer_timeout_s=0.5).run_spec(
-            ExperimentSpec(run_id="t7-dead", repeat_idx=0, server_id="dead", kind=TestKind.DOWNLOAD, payload_bytes=1024)
+        records = ParallelComparator(
+            connect_timeout_s=0.3,
+            transfer_timeout_s=0.5,
+        ).run(
+            (dead_ep, live_ep),
+            (
+                ExperimentSpec(
+                    run_id="t7",
+                    repeat_idx=0,
+                    server_id="placeholder",
+                    kind=TestKind.DOWNLOAD,
+                    payload_bytes=1024,
+                ),
+            ),
         )
-        live_rec = MeasurementRunner(live_ep, connect_timeout_s=2.0, transfer_timeout_s=5.0).run_spec(
-            ExperimentSpec(run_id="t7-live", repeat_idx=0, server_id="meas-2", kind=TestKind.DOWNLOAD, payload_bytes=1024)
-        )
+        by_server = {record.server_id: record for record in records}
+        dead_rec = by_server["dead"]
+        live_rec = by_server["meas-2"]
 
         self.assertFalse(dead_rec.ok)
         self.assertIsNotNone(dead_rec.error)
         self.assertTrue(live_rec.ok)
 
-        def test_t8_unknown_session_rejected_gracefully(self) -> None:
-            tcp_p, _ = self.srv1.bound_ports
-            codec = JsonFrameCodec()
-            with socket.create_connection(("127.0.0.1", tcp_p), timeout=3.0) as sock:
-                sock.settimeout(3.0)
+    def test_experiment_runner_writes_records_and_average_csv(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            out_json = Path(temp_dir) / "experiments.json"
+            out_csv = Path(temp_dir) / "averages.csv"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "scripts/run_experiments.py",
+                    "--directory-host",
+                    "127.0.0.1",
+                    "--directory-port",
+                    str(self.dir_port),
+                    "--server-id",
+                    "meas-1",
+                    "--repeats",
+                    "1",
+                    "--probe-count",
+                    "1",
+                    "--out-json",
+                    str(out_json),
+                    "--out-csv",
+                    str(out_csv),
+                ],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            output = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(output["records"])
+            self.assertEqual({row["experiment"] for row in output["averages"]}, {"E1", "E2", "E3"})
+            self.assertEqual(len(output["averages"]), 15)
+            e1_sizes = {
+                row["payload_bytes"]
+                for row in output["records"]
+                if row["experiment"] == "E1"
+            }
+            self.assertEqual(e1_sizes, {1_000_000, 10_000_000})
+            self.assertTrue(out_csv.is_file())
+
+    def test_t8_unknown_and_unbound_sessions_are_rejected(self) -> None:
+        tcp_p, _ = self.srv1.bound_ports
+        codec = JsonFrameCodec()
+
+        with socket.create_connection(("127.0.0.1", tcp_p), timeout=3.0) as owner:
+            owner.settimeout(3.0)
+            codec.send_message(owner, SessionOpenMessage(request_id="owner-open", client_id="owner"))
+            owner_ack = codec.recv_message(owner)
+            self.assertIsInstance(owner_ack, SessionAckMessage)
+            assert isinstance(owner_ack, SessionAckMessage)
+
+            with socket.create_connection(("127.0.0.1", tcp_p), timeout=3.0) as unbound:
+                unbound.settimeout(3.0)
                 codec.send_message(
-                    sock,
+                    unbound,
                     TestRequestMessage(
-                        request_id="bad-sess",
-                        session_id="0000000000000000",
+                        request_id="unbound-test",
+                        session_id=owner_ack.session_id,
                         kind=TestKind.DOWNLOAD,
                         payload_bytes=1024,
                     ),
                 )
-                resp = codec.recv_message(sock)
-                self.assertIsInstance(resp, ErrorMessage)
-                assert isinstance(resp, ErrorMessage)
-                self.assertEqual(resp.code, ErrorCode.UNKNOWN_SESSION)
+                unbound_result = codec.recv_message(unbound)
+                self.assertIsInstance(unbound_result, ErrorMessage)
+                assert isinstance(unbound_result, ErrorMessage)
+                self.assertEqual(unbound_result.code, ErrorCode.UNKNOWN_SESSION)
 
+                codec.send_message(
+                    unbound,
+                    SessionCloseMessage(request_id="foreign-close", session_id=owner_ack.session_id),
+                )
+                close_result = codec.recv_message(unbound)
+                self.assertIsInstance(close_result, ErrorMessage)
+                assert isinstance(close_result, ErrorMessage)
+                self.assertEqual(close_result.code, ErrorCode.UNKNOWN_SESSION)
 
-        def test_t1_explicit_deregister_per_server_and_malformed_register_rejected(self) -> None:
-            codec = JsonFrameCodec()
+            codec.send_message(
+                owner,
+                TestRequestMessage(
+                    request_id="owner-test",
+                    session_id=owner_ack.session_id,
+                    kind=TestKind.DOWNLOAD,
+                    payload_bytes=1024,
+                ),
+            )
+            ready = codec.recv_message(owner)
+            self.assertIsInstance(ready, TestReadyMessage)
+            payload = recv_exact(owner, 1024)
+            self.assertEqual(len(payload), 1024)
+            result = codec.recv_message(owner)
+            self.assertIsInstance(result, TestResultMessage)
 
-            # 1. Malformed REGISTER frame must be rejected without mutating the registry.
-            with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as bad_sock:
-                bad_sock.settimeout(3.0)
-                bad_payload = b'{"type":"REGISTER","request_id":"bad-reg","server":{"server_id":""}}'
-                bad_sock.sendall(len(bad_payload).to_bytes(4, "big") + bad_payload)
-                bad_resp = codec.recv_message(bad_sock)
-                self.assertIsInstance(bad_resp, ErrorMessage)
-                assert isinstance(bad_resp, ErrorMessage)
-                self.assertEqual(bad_resp.code, ErrorCode.INVALID_PAYLOAD)
+    def test_t1_explicit_deregister_per_server_and_malformed_register_rejected(self) -> None:
+        codec = JsonFrameCodec()
 
-            # 2. Explicit DEREGISTER for meas-1 leaves meas-2 discoverable.
-            with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as d1_sock:
-                d1_sock.settimeout(3.0)
-                codec.send_message(d1_sock, DeregisterMessage(request_id="dereg-1", server_id="meas-1"))
-                ack1 = codec.recv_message(d1_sock)
-                self.assertIsInstance(ack1, DirectoryAckMessage)
+        with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as bad_sock:
+            bad_sock.settimeout(3.0)
+            bad_payload = b'{"type":"REGISTER","request_id":"bad-reg","server":{"server_id":""}}'
+            bad_sock.sendall(len(bad_payload).to_bytes(4, "big") + bad_payload)
+            bad_resp = codec.recv_message(bad_sock)
+            self.assertIsInstance(bad_resp, ErrorMessage)
+            assert isinstance(bad_resp, ErrorMessage)
+            self.assertEqual(bad_resp.code, ErrorCode.INVALID_PAYLOAD)
 
-            with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as disc_sock:
-                disc_sock.settimeout(3.0)
-                codec.send_message(disc_sock, DiscoverMessage(request_id="disc-after-1"))
-                disc1 = codec.recv_message(disc_sock)
-                self.assertIsInstance(disc1, DirectoryServersMessage)
-                assert isinstance(disc1, DirectoryServersMessage)
-                self.assertEqual([s.server_id for s in disc1.servers], ["meas-2"])
+        with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as d1_sock:
+            d1_sock.settimeout(3.0)
+            codec.send_message(d1_sock, DeregisterMessage(request_id="dereg-1", server_id="meas-1"))
+            ack1 = codec.recv_message(d1_sock)
+            self.assertIsInstance(ack1, DirectoryAckMessage)
 
-            # 3. Explicit DEREGISTER for meas-2 leaves registry empty.
-            with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as d2_sock:
-                d2_sock.settimeout(3.0)
-                codec.send_message(d2_sock, DeregisterMessage(request_id="dereg-2", server_id="meas-2"))
-                ack2 = codec.recv_message(d2_sock)
-                self.assertIsInstance(ack2, DirectoryAckMessage)
+        with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as disc_sock:
+            disc_sock.settimeout(3.0)
+            codec.send_message(disc_sock, DiscoverMessage(request_id="disc-after-1"))
+            disc1 = codec.recv_message(disc_sock)
+            self.assertIsInstance(disc1, DirectoryServersMessage)
+            assert isinstance(disc1, DirectoryServersMessage)
+            self.assertEqual([s.server_id for s in disc1.servers], ["meas-2"])
 
-            with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as disc_sock:
-                disc_sock.settimeout(3.0)
-                codec.send_message(disc_sock, DiscoverMessage(request_id="disc-after-2"))
-                disc2 = codec.recv_message(disc_sock)
-                self.assertIsInstance(disc2, DirectoryServersMessage)
-                assert isinstance(disc2, DirectoryServersMessage)
-                self.assertEqual(disc2.servers, ())
+        with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as d2_sock:
+            d2_sock.settimeout(3.0)
+            codec.send_message(d2_sock, DeregisterMessage(request_id="dereg-2", server_id="meas-2"))
+            ack2 = codec.recv_message(d2_sock)
+            self.assertIsInstance(ack2, DirectoryAckMessage)
+
+        with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as disc_sock:
+            disc_sock.settimeout(3.0)
+            codec.send_message(disc_sock, DiscoverMessage(request_id="disc-after-2"))
+            disc2 = codec.recv_message(disc_sock)
+            self.assertIsInstance(disc2, DirectoryServersMessage)
+            assert isinstance(disc2, DirectoryServersMessage)
+            self.assertEqual(disc2.servers, ())
+
+        for server, server_id in ((self.srv1, "meas-1"), (self.srv2, "meas-2")):
+            tcp_port, udp_port = server.bound_ports
+            with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as register_sock:
+                register_sock.settimeout(3.0)
+                codec.send_message(
+                    register_sock,
+                    RegisterMessage(
+                        request_id=f"restore-{server_id}",
+                        server=ServerEndpoint(server_id, "127.0.0.1", tcp_port, udp_port),
+                    ),
+                )
+                restored = codec.recv_message(register_sock)
+                self.assertIsInstance(restored, DirectoryAckMessage)
 
 
 if __name__ == "__main__":

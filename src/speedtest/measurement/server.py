@@ -51,6 +51,7 @@ class MeasurementServer:
         self._tcp_port = tcp_port
         self._udp_port = udp_port
         self._server_id = server_id
+        self._advertise_host_was_set = advertise_host is not None
         self._advertise_host = advertise_host or ("127.0.0.1" if host == "0.0.0.0" else host)
         self._directory_addr = directory_addr
         self._max_workers = max_workers
@@ -93,6 +94,11 @@ class MeasurementServer:
         self._udp_sock = udp_sock
 
         actual_tcp, actual_udp = self.bound_ports
+        if self._host == "0.0.0.0" and not self._advertise_host_was_set:
+            logger.warning(
+                "Binding to 0.0.0.0; set --advertise-host to an address reachable by clients "
+                "(otherwise 127.0.0.1 will be advertised)"
+            )
         handler = MeasurementConnectionHandler(
             self._sessions,
             self._codec,
@@ -148,7 +154,7 @@ class MeasurementServer:
                 self._registrar.deregister()
             if self._responder is not None:
                 self._responder.stop()
-            pool.shutdown(wait=False, cancel_futures=True)
+            pool.shutdown(wait=True, cancel_futures=True)
             for sock in (tcp_sock, udp_sock):
                 try:
                     sock.close()

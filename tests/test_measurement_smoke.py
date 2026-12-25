@@ -64,6 +64,112 @@ class MeasurementLiveSmokeTests(unittest.TestCase):
         self.dir_server.shutdown()
         self.dir_thread.join(timeout=3.0)
 
+    def test_t2_tcp_download_sends_exact_payload(self) -> None:
+        payload_bytes = 70001
+        with socket.create_connection(("127.0.0.1", self.meas_tcp_port), timeout=3.0) as sock:
+            sock.settimeout(3.0)
+            self.codec.send_message(sock, SessionOpenMessage(request_id="t2-open", client_id="t2"))
+            opened = self.codec.recv_message(sock)
+            self.assertIsInstance(opened, SessionAckMessage)
+            assert isinstance(opened, SessionAckMessage)
+            self.codec.send_message(
+                sock,
+                TestRequestMessage(
+                    request_id="t2-download",
+                    session_id=opened.session_id,
+                    kind=TestKind.DOWNLOAD,
+                    payload_bytes=payload_bytes,
+                ),
+            )
+            ready = self.codec.recv_message(sock)
+            self.assertIsInstance(ready, TestReadyMessage)
+            assert isinstance(ready, TestReadyMessage)
+            self.assertEqual(ready.payload_bytes, payload_bytes)
+            payload = recv_exact(sock, payload_bytes)
+            self.assertEqual(len(payload), payload_bytes)
+            self.assertEqual(payload, b"\x00" * payload_bytes)
+            result = self.codec.recv_message(sock)
+            self.assertIsInstance(result, TestResultMessage)
+            assert isinstance(result, TestResultMessage)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.bytes_transferred, payload_bytes)
+
+    def test_t3_tcp_upload_counts_exact_payload(self) -> None:
+        payload_bytes = 70001
+        payload = b"\x5a" * payload_bytes
+        with socket.create_connection(("127.0.0.1", self.meas_tcp_port), timeout=3.0) as sock:
+            sock.settimeout(3.0)
+            self.codec.send_message(sock, SessionOpenMessage(request_id="t3-open", client_id="t3"))
+            opened = self.codec.recv_message(sock)
+            self.assertIsInstance(opened, SessionAckMessage)
+            assert isinstance(opened, SessionAckMessage)
+            self.codec.send_message(
+                sock,
+                TestRequestMessage(
+                    request_id="t3-upload",
+                    session_id=opened.session_id,
+                    kind=TestKind.UPLOAD,
+                    payload_bytes=payload_bytes,
+                ),
+            )
+            ready = self.codec.recv_message(sock)
+            self.assertIsInstance(ready, TestReadyMessage)
+            send_all(sock, payload)
+            result = self.codec.recv_message(sock)
+            self.assertIsInstance(result, TestResultMessage)
+            assert isinstance(result, TestResultMessage)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.bytes_transferred, payload_bytes)
+            if result.elapsed_s > 0.0:
+                self.assertAlmostEqual(
+                    result.throughput_mbps,
+                    (8.0 * payload_bytes) / (result.elapsed_s * 1e6),
+                )
+            else:
+                self.assertEqual(result.throughput_mbps, 0.0)
+
+    def test_t4_udp_replies_echo_session_and_sequence(self) -> None:
+        with socket.create_connection(("127.0.0.1", self.meas_tcp_port), timeout=3.0) as control:
+            control.settimeout(3.0)
+            self.codec.send_message(control, SessionOpenMessage(request_id="t4-open", client_id="t4"))
+            opened = self.codec.recv_message(control)
+            self.assertIsInstance(opened, SessionAckMessage)
+            assert isinstance(opened, SessionAckMessage)
+            self.codec.send_message(
+                control,
+                TestRequestMessage(
+                    request_id="t4-udp",
+                    session_id=opened.session_id,
+                    kind=TestKind.UDP,
+                    probe_count=3,
+                    probe_timeout_ms=500,
+                    seed=10,
+                ),
+            )
+            ready = self.codec.recv_message(control)
+            self.assertIsInstance(ready, TestReadyMessage)
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_sock:
+                udp_sock.settimeout(2.0)
+                for seq in range(3):
+                    udp_sock.sendto(
+                        UdpPacket(opened.session_id, seq, KIND_PROBE, b"t4").pack(),
+                        ("127.0.0.1", self.meas_udp_port),
+                    )
+                    raw, _ = udp_sock.recvfrom(4096)
+                    reply = UdpPacket.unpack(raw)
+                    self.assertIsNotNone(reply)
+                    assert reply is not None
+                    self.assertEqual(reply.session_id, opened.session_id)
+                    self.assertEqual(reply.seq, seq)
+                    self.assertEqual(reply.kind, KIND_REPLY)
+
+            result = self.codec.recv_message(control)
+            self.assertIsInstance(result, TestResultMessage)
+            assert isinstance(result, TestResultMessage)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.timely_replies, 3)
+
     def test_register_discover_tcp_and_udp_and_deregister(self) -> None:
         # 1. Verify auto-registration in Directory
         with socket.create_connection(("127.0.0.1", self.dir_port), timeout=3.0) as d_sock:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import socket
+import struct
 import threading
 from typing import Callable
 
@@ -79,16 +80,17 @@ class UdpResponder:
         payload: bytes,
         addr: tuple[str, int],
         timer: threading.Timer | None,
-    ) -> None:
+    ) -> bool:
         if timer is not None:
             with self._timers_lock:
                 self._timers.discard(timer)
         if self._stop.is_set():
-            return
+            return False
         try:
             self._sock.sendto(payload, addr)
         except OSError:
-            pass
+            return False
+        return True
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -99,7 +101,10 @@ class UdpResponder:
             except OSError:
                 break
 
-            parsed = self._unpack_probe(data)
+            try:
+                parsed = self._unpack_probe(data)
+            except (UnicodeError, ValueError, struct.error):
+                continue
             if parsed is None:
                 continue
             session_id, seq, echo = parsed
@@ -107,29 +112,29 @@ class UdpResponder:
             session = self._sessions.get(session_id)
             if session is None or not session.udp_active:
                 continue
-            if not self._sessions.record_udp_probe(session_id):
+            if not self._sessions.record_udp_probe(session_id, seq):
                 continue
 
-            effective_policy = self._policy
-            if session.udp_drop_prob is not None or session.udp_delay_ms is not None:
-                drop = self._policy.drop_prob if session.udp_drop_prob is None else session.udp_drop_prob
-                delay = self._policy.delay_ms if session.udp_delay_ms is None else session.udp_delay_ms
-                seed = session.udp_seed if session.udp_seed is not None else None
-                effective_policy = LossDelayPolicy(drop_prob=drop, delay_ms=delay, seed=seed)
-
-            if effective_policy.should_drop():
+            if self._sessions.should_drop_udp_probe(session_id, self._policy.should_drop):
+                self._sessions.complete_udp_probe(session_id, seq, replied=False)
                 continue
 
             reply = self._pack_reply(session_id, seq, echo)
-            delay_s = effective_policy.delay_ms / 1000.0
+            delay_ms = self._policy.delay_ms if session.udp_delay_ms is None else session.udp_delay_ms
+            delay_s = delay_ms / 1000.0
             if delay_s <= 0.0:
-                self._send_reply(reply, addr, None)
+                sent = self._send_reply(reply, addr, None)
+                self._sessions.complete_udp_probe(session_id, seq, replied=sent)
                 continue
 
             holder: list[threading.Timer] = []
 
-            def _fire() -> None:
-                self._send_reply(reply, addr, holder[0] if holder else None)
+            def _fire(
+                payload: bytes = reply,
+                client_addr: tuple[str, int] = addr,
+                timer_holder: list[threading.Timer] = holder,
+            ) -> None:
+                self._send_reply(payload, client_addr, timer_holder[0] if timer_holder else None)
 
             timer = threading.Timer(delay_s, _fire)
             holder.append(timer)
@@ -137,3 +142,4 @@ class UdpResponder:
             with self._timers_lock:
                 self._timers.add(timer)
             timer.start()
+            self._sessions.complete_udp_probe(session_id, seq, replied=True)

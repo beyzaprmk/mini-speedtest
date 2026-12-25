@@ -1,5 +1,5 @@
 mini-speedtest/
-├── pyproject.toml                  # Python 3.12+ (tek ortak venv uyumlu)
+├── pyproject.toml                  # Python 3.11+ (tek ortak venv uyumlu)
 ├── README.md
 ├── configs/
 │   ├── local.json

@@ -74,11 +74,19 @@ class MeasurementConnectionHandler:
                     continue
 
                 if isinstance(msg, SessionCloseMessage):
-                    if bound_session_id == msg.session_id:
-                        self._sessions.remove(msg.session_id)
-                        bound_session_id = None
-                    else:
-                        self._sessions.remove(msg.session_id)
+                    if bound_session_id != msg.session_id:
+                        self._codec.send_message(
+                            conn,
+                            ErrorMessage(
+                                request_id=msg.request_id,
+                                code=ErrorCode.UNKNOWN_SESSION,
+                                message=f"session is not bound to this connection: {msg.session_id}",
+                            ),
+                        )
+                        continue
+
+                    self._sessions.remove(msg.session_id)
+                    bound_session_id = None
                     self._codec.send_message(
                         conn,
                         SessionCloseMessage(request_id=msg.request_id, session_id=msg.session_id),
@@ -115,7 +123,7 @@ class MeasurementConnectionHandler:
         bound_session_id: str | None,
     ) -> None:
         session = self._sessions.get(msg.session_id)
-        if session is None or (bound_session_id is not None and bound_session_id != msg.session_id):
+        if session is None or bound_session_id != msg.session_id:
             self._codec.send_message(
                 conn,
                 ErrorMessage(
@@ -146,16 +154,22 @@ class MeasurementConnectionHandler:
             )
             self._codec.send_message(conn, ready)
 
-            updated = self._sessions.get(msg.session_id)
-            received = updated.udp_received_probes if updated is not None else 0
+            wait_s = (
+                (msg.probe_timeout_ms + min(msg.probe_interval_ms, 50)) * msg.probe_count / 1000.0
+                + self._control_timeout_s
+            )
+            completed = self._sessions.wait_for_udp_completion(msg.session_id, wait_s)
+            updated = self._sessions.finish_udp_window(msg.session_id)
+            replied = updated.udp_replied_probes if updated is not None else 0
             result = TestResultMessage(
                 request_id=msg.request_id,
                 session_id=msg.session_id,
                 kind=TestKind.UDP,
-                ok=True,
+                ok=completed,
                 probes_sent=msg.probe_count,
-                timely_replies=received,
-                unsuccessful_probes=max(0, msg.probe_count - received),
+                timely_replies=replied,
+                unsuccessful_probes=max(0, msg.probe_count - replied),
+                error=None if completed else "UDP probe window timed out before all probes were processed",
             )
             self._codec.send_message(conn, result)
             return

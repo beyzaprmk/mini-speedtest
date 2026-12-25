@@ -27,5 +27,8 @@ class UdpPacket:
         sid_raw, seq, kind = HEADER_STRUCT.unpack_from(data, 0)
         if kind not in (KIND_PROBE, KIND_REPLY):
             return None
-        sid = sid_raw.rstrip(b"\x00").decode("ascii", errors="strict")
+        try:
+            sid = sid_raw.rstrip(b"\x00").decode("ascii", errors="strict")
+        except UnicodeDecodeError:
+            return None
         return cls(session_id=sid, seq=seq, kind=kind, echo=data[HEADER_STRUCT.size :])

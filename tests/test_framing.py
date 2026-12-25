@@ -14,6 +14,7 @@ from speedtest.net.framing import (
     send_all,
     write_frame,
 )
+from speedtest.measurement.tcp_transfers import recv_upload_payload
 
 
 class _ScriptedSocket:
@@ -82,6 +83,18 @@ class FramingTests(unittest.TestCase):
         sock = _ScriptedSocket(recv_chunks=[b"\x00\x00\x00", socket.timeout("timed out")])
         with self.assertRaises(socket.timeout):
             recv_exact(sock, 4)  # type: ignore[arg-type]
+
+    def test_t9_premature_tcp_eof_is_failed_upload(self) -> None:
+        receiver, sender = socket.socketpair()
+        sender.close()
+        try:
+            receiver.settimeout(1.0)
+            result = recv_upload_payload(receiver, 10)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.bytes_transferred, 0)
+            self.assertEqual(result.error, "premature EOF")
+        finally:
+            receiver.close()
 
     def test_read_frame_rejects_oversized_header(self) -> None:
         bad_header = LEN_STRUCT.pack(MAX_FRAME_BYTES + 1)
