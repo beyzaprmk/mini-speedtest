@@ -40,7 +40,7 @@ def send_download_payload(conn: socket.socket, total_bytes: int) -> TransferResu
         return TransferResult(True, sent, elapsed, compute_throughput_mbps(sent, elapsed))
     except (socket.timeout, OSError) as exc:
         elapsed = time.monotonic() - start
-        return TransferResult(False, sent, elapsed, 0.0, f"download failed: {exc}")
+        return TransferResult(False, sent, elapsed, 0.0, f"send failed: {exc}")
 
 
 def recv_upload_payload(conn: socket.socket, total_bytes: int) -> TransferResult:
@@ -66,4 +66,4 @@ def recv_upload_payload(conn: socket.socket, total_bytes: int) -> TransferResult
         return TransferResult(True, received, elapsed, compute_throughput_mbps(received, elapsed))
     except (socket.timeout, OSError) as exc:
         elapsed = (time.monotonic() - start) if started else 0.0
-        return TransferResult(False, received, elapsed, 0.0, f"upload failed: {exc}")
+        return TransferResult(False, received, elapsed, 0.0, f"receive failed: {exc}")

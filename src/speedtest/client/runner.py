@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-import math
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 import socket
-import time
 import uuid
 
+from speedtest.client.udp_prober import PROBE_ECHO, run_probes
 from speedtest.measurement.tcp_transfers import recv_upload_payload, send_download_payload
-from speedtest.net.framing import recv_exact
 from speedtest.protocol.codec import JsonFrameCodec
 from speedtest.protocol.messages import (
     ErrorMessage,
@@ -20,7 +19,7 @@ from speedtest.protocol.messages import (
     TestRequestMessage,
     TestResultMessage,
 )
-from speedtest.protocol.udp_packet import KIND_PROBE, KIND_REPLY, UdpPacket
+from speedtest.protocol.udp_packet import HEADER_STRUCT
 
 
 class MeasurementClientError(RuntimeError):
@@ -37,9 +36,10 @@ class ExperimentSpec:
     probe_count: int = 50
     probe_timeout_ms: int = 500
     probe_interval_ms: int = 10
-    drop_prob: float = 0.0
-    delay_ms: float = 0.0
-    seed: int | None = 42
+    # None leaves the choice to the server (its --drop-prob, --delay-ms, --seed).
+    drop_prob: float | None = None
+    delay_ms: float | None = None
+    seed: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,8 +62,8 @@ class MeasurementRecord:
     rtt_max_ms: float | None
     jitter_ms: float | None
     seed: int | None
-    drop_prob: float
-    delay_ms: float
+    drop_prob: float | None
+    delay_ms: float | None
     error: str | None = None
 
     def to_dict(self) -> dict[str, object]:
@@ -92,11 +92,43 @@ class MeasurementRecord:
         }
 
 
-def _compute_jitter_ms(rtts_ms: list[float]) -> float | None:
-    if len(rtts_ms) < 2:
-        return None
-    diffs = [abs(rtts_ms[i] - rtts_ms[i - 1]) for i in range(1, len(rtts_ms))]
-    return sum(diffs) / len(diffs)
+def _base_record(
+    spec: ExperimentSpec,
+    *,
+    ok: bool,
+    bytes_transferred: int = 0,
+    elapsed_s: float = 0.0,
+    throughput_mbps: float = 0.0,
+    error: str | None = None,
+) -> MeasurementRecord:
+    return MeasurementRecord(
+        run_id=spec.run_id,
+        repeat_idx=spec.repeat_idx,
+        server_id=spec.server_id,
+        kind=spec.kind.value,
+        ok=ok,
+        bytes_transferred=bytes_transferred,
+        elapsed_s=elapsed_s,
+        throughput_mbps=throughput_mbps,
+        probes_sent=0,
+        timely_replies=0,
+        unsuccessful_probes=0,
+        late_replies_ignored=0,
+        loss_pct=None,
+        rtt_min_ms=None,
+        rtt_avg_ms=None,
+        rtt_max_ms=None,
+        jitter_ms=None,
+        seed=spec.seed,
+        drop_prob=spec.drop_prob,
+        delay_ms=spec.delay_ms,
+        error=error,
+    )
+
+
+def failed_record(spec: ExperimentSpec, error: str) -> MeasurementRecord:
+    """A test that produced no measurement (so no loss or throughput value either)."""
+    return _base_record(spec, ok=False, error=error)
 
 
 class MeasurementRunner:
@@ -117,117 +149,120 @@ class MeasurementRunner:
         self._transfer_timeout_s = transfer_timeout_s
         self._codec = codec if codec is not None else JsonFrameCodec()
 
-    def run_spec(self, spec: ExperimentSpec) -> MeasurementRecord:
+    def run_spec(
+        self,
+        spec: ExperimentSpec,
+        before_test: Callable[[], None] | None = None,
+    ) -> MeasurementRecord:
+        """Runs one test in its own session; failures are returned as records.
+
+        before_test is called once the session is open, just before the test is
+        requested. Experiments use it to start several clients together.
+        """
         try:
             with socket.create_connection(
                 (self._endpoint.host, self._endpoint.tcp_port),
                 timeout=self._connect_timeout_s,
             ) as sock:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 sock.settimeout(self._connect_timeout_s)
-                self._codec.send_message(
-                    sock,
-                    SessionOpenMessage(request_id=f"open-{uuid.uuid4().hex[:8]}", client_id=self._client_id),
-                )
-                ack = self._codec.recv_message(sock)
-                if isinstance(ack, ErrorMessage):
-                    raise MeasurementClientError(f"SESSION_OPEN failed: [{ack.code.value}] {ack.message}")
-                if not isinstance(ack, SessionAckMessage):
-                    raise MeasurementClientError(f"Unexpected SESSION_OPEN reply: {type(ack).__name__}")
+                ack = self._open_session(sock)
+                if before_test is not None:
+                    before_test()
+                if spec.kind == TestKind.UDP:
+                    return self._run_udp(sock, ack.session_id, ack.udp_port, spec)
+                record = self._run_tcp(sock, ack.session_id, spec)
+                if record.ok:
+                    # After a failed transfer the byte stream is out of step, so
+                    # the connection is simply closed; the server cleans up.
+                    self._close_session(sock, ack.session_id)
+                return record
+        except (OSError, ValueError, MeasurementClientError) as exc:
+            return failed_record(spec, str(exc) or type(exc).__name__)
 
-                session_id = ack.session_id
-                udp_port = ack.udp_port
-                try:
-                    if spec.kind == TestKind.UDP:
-                        return self._run_udp(sock, session_id, udp_port, spec)
-                    return self._run_tcp(sock, session_id, spec)
-                finally:
-                    try:
-                        self._codec.send_message(
-                            sock,
-                            SessionCloseMessage(request_id=f"close-{uuid.uuid4().hex[:8]}", session_id=session_id),
-                        )
-                        self._codec.recv_message(sock)
-                    except OSError:
-                        pass
-        except (OSError, MeasurementClientError) as exc:
-            return MeasurementRecord(
-                run_id=spec.run_id,
-                repeat_idx=spec.repeat_idx,
-                server_id=self._endpoint.server_id,
-                kind=spec.kind.value,
-                ok=False,
-                bytes_transferred=0,
-                elapsed_s=0.0,
-                throughput_mbps=0.0,
-                probes_sent=0,
-                timely_replies=0,
-                unsuccessful_probes=spec.probe_count if spec.kind == TestKind.UDP else 0,
-                late_replies_ignored=0,
-                loss_pct=100.0 if spec.kind == TestKind.UDP else None,
-                rtt_min_ms=None,
-                rtt_avg_ms=None,
-                rtt_max_ms=None,
-                jitter_ms=None,
-                seed=spec.seed,
-                drop_prob=spec.drop_prob,
-                delay_ms=spec.delay_ms,
-                error=str(exc),
-            )
-
-    def _run_tcp(self, sock: socket.socket, session_id: str, spec: ExperimentSpec) -> MeasurementRecord:
-        req = TestRequestMessage(
-            request_id=f"req-{uuid.uuid4().hex[:8]}",
-            session_id=session_id,
-            kind=spec.kind,
-            payload_bytes=spec.payload_bytes,
-            drop_prob=spec.drop_prob,
-            delay_ms=spec.delay_ms,
-            seed=spec.seed,
+    def _open_session(self, sock: socket.socket) -> SessionAckMessage:
+        self._codec.send_message(
+            sock,
+            SessionOpenMessage(request_id=f"open-{uuid.uuid4().hex[:8]}", client_id=self._client_id),
         )
-        self._codec.send_message(sock, req)
+        ack = self._codec.recv_message(sock)
+        if isinstance(ack, ErrorMessage):
+            raise MeasurementClientError(f"SESSION_OPEN failed: [{ack.code.value}] {ack.message}")
+        if not isinstance(ack, SessionAckMessage):
+            raise MeasurementClientError(f"Unexpected SESSION_OPEN reply: {type(ack).__name__}")
+        return ack
+
+    def _close_session(self, sock: socket.socket, session_id: str) -> TestResultMessage | None:
+        """Closes the session and returns a TEST_RESULT that was still queued, if any."""
+        result: TestResultMessage | None = None
+        try:
+            sock.settimeout(self._connect_timeout_s)
+            self._codec.send_message(
+                sock,
+                SessionCloseMessage(request_id=f"close-{uuid.uuid4().hex[:8]}", session_id=session_id),
+            )
+            while True:
+                msg = self._codec.recv_message(sock)
+                if isinstance(msg, TestResultMessage):
+                    result = msg
+                else:
+                    return result
+        except (OSError, ValueError):
+            return result
+
+    def _request_test(self, sock: socket.socket, request: TestRequestMessage) -> None:
+        self._codec.send_message(sock, request)
         ready = self._codec.recv_message(sock)
         if isinstance(ready, ErrorMessage):
             raise MeasurementClientError(f"TEST_REQUEST rejected: [{ready.code.value}] {ready.message}")
         if not isinstance(ready, TestReadyMessage):
-            raise MeasurementClientError(f"Unexpected TEST_READY reply: {type(ready).__name__}")
+            raise MeasurementClientError(f"Unexpected TEST_REQUEST reply: {type(ready).__name__}")
+
+    def _run_tcp(self, sock: socket.socket, session_id: str, spec: ExperimentSpec) -> MeasurementRecord:
+        self._request_test(
+            sock,
+            TestRequestMessage(
+                request_id=f"req-{uuid.uuid4().hex[:8]}",
+                session_id=session_id,
+                kind=spec.kind,
+                payload_bytes=spec.payload_bytes,
+            ),
+        )
 
         sock.settimeout(self._transfer_timeout_s)
         if spec.kind == TestKind.DOWNLOAD:
-            xfer = recv_upload_payload(sock, spec.payload_bytes)
+            local = recv_upload_payload(sock, spec.payload_bytes)
         else:
-            xfer = send_download_payload(sock, spec.payload_bytes)
+            local = send_download_payload(sock, spec.payload_bytes)
+        if not local.ok:
+            return _base_record(
+                spec,
+                ok=False,
+                bytes_transferred=local.bytes_transferred,
+                elapsed_s=local.elapsed_s,
+                error=local.error,
+            )
 
-        server_res = self._codec.recv_message(sock)
-        ok = xfer.ok and isinstance(server_res, TestResultMessage) and server_res.ok
-        err = xfer.error
-        if isinstance(server_res, ErrorMessage):
-            ok = False
-            err = f"[{server_res.code.value}] {server_res.message}"
-        elif isinstance(server_res, TestResultMessage) and server_res.error:
-            err = err or server_res.error
+        result = self._codec.recv_message(sock)
+        if isinstance(result, ErrorMessage):
+            raise MeasurementClientError(f"[{result.code.value}] {result.message}")
+        if not isinstance(result, TestResultMessage):
+            raise MeasurementClientError(f"Unexpected TEST_RESULT reply: {type(result).__name__}")
 
-        return MeasurementRecord(
-            run_id=spec.run_id,
-            repeat_idx=spec.repeat_idx,
-            server_id=self._endpoint.server_id,
-            kind=spec.kind.value,
+        # The receiver's measurement counts: ours for a download, the server's for
+        # an upload (our own send only fills the local socket buffer).
+        measured = local if spec.kind == TestKind.DOWNLOAD else result
+        ok = result.ok and measured.bytes_transferred == spec.payload_bytes
+        error = result.error
+        if not ok and error is None:
+            error = f"received {measured.bytes_transferred} of {spec.payload_bytes} bytes"
+        return _base_record(
+            spec,
             ok=ok,
-            bytes_transferred=xfer.bytes_transferred,
-            elapsed_s=xfer.elapsed_s,
-            throughput_mbps=xfer.throughput_mbps,
-            probes_sent=0,
-            timely_replies=0,
-            unsuccessful_probes=0,
-            late_replies_ignored=0,
-            loss_pct=None,
-            rtt_min_ms=None,
-            rtt_avg_ms=None,
-            rtt_max_ms=None,
-            jitter_ms=None,
-            seed=spec.seed,
-            drop_prob=spec.drop_prob,
-            delay_ms=spec.delay_ms,
-            error=err,
+            bytes_transferred=measured.bytes_transferred,
+            elapsed_s=measured.elapsed_s,
+            throughput_mbps=measured.throughput_mbps if ok else 0.0,
+            error=error,
         )
 
     def _run_udp(
@@ -237,101 +272,44 @@ class MeasurementRunner:
         udp_port: int,
         spec: ExperimentSpec,
     ) -> MeasurementRecord:
-        req = TestRequestMessage(
-            request_id=f"udp-{uuid.uuid4().hex[:8]}",
-            session_id=session_id,
-            kind=TestKind.UDP,
-            probe_count=spec.probe_count,
-            probe_timeout_ms=spec.probe_timeout_ms,
-            probe_interval_ms=spec.probe_interval_ms,
-            drop_prob=spec.drop_prob,
-            delay_ms=spec.delay_ms,
-            seed=spec.seed,
+        self._request_test(
+            sock,
+            TestRequestMessage(
+                request_id=f"udp-{uuid.uuid4().hex[:8]}",
+                session_id=session_id,
+                kind=TestKind.UDP,
+                probe_count=spec.probe_count,
+                probe_timeout_ms=spec.probe_timeout_ms,
+                probe_interval_ms=spec.probe_interval_ms,
+                drop_prob=spec.drop_prob,
+                delay_ms=spec.delay_ms,
+                seed=spec.seed,
+            ),
         )
-        self._codec.send_message(sock, req)
-        ready = self._codec.recv_message(sock)
-        if isinstance(ready, ErrorMessage):
-            raise MeasurementClientError(f"UDP TEST_REQUEST rejected: [{ready.code.value}] {ready.message}")
-        if not isinstance(ready, TestReadyMessage):
-            raise MeasurementClientError(f"Unexpected UDP TEST_READY reply: {type(ready).__name__}")
+        stats = run_probes(
+            (self._endpoint.host, udp_port),
+            session_id,
+            count=spec.probe_count,
+            timeout_s=spec.probe_timeout_ms / 1000.0,
+            interval_s=spec.probe_interval_ms / 1000.0,
+        )
+        # Without the server's confirmation the session may have ended early, and
+        # the missing replies would not be a valid loss measurement.
+        result = self._close_session(sock, session_id)
+        confirmed = result is not None and result.ok
 
-        timeout_s = spec.probe_timeout_ms / 1000.0
-        interval_s = spec.probe_interval_ms / 1000.0
-        rtts_ms: list[float] = []
-        timely = 0
-        late_ignored = 0
-        start_all = time.monotonic()
-
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_sock:
-            target = (self._endpoint.host, udp_port)
-            for seq in range(spec.probe_count):
-                pkt = UdpPacket(session_id=session_id, seq=seq, kind=KIND_PROBE, echo=b"probe").pack()
-                send_t = time.monotonic()
-                deadline = send_t + timeout_s
-                udp_sock.sendto(pkt, target)
-
-                matched = False
-                while True:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0.0:
-                        break
-                    udp_sock.settimeout(rem)
-                    try:
-                        raw, _ = udp_sock.recvfrom(4096)
-                    except socket.timeout:
-                        break
-                    except OSError:
-                        break
-
-                    reply = UdpPacket.unpack(raw)
-                    now = time.monotonic()
-                    if reply is None or reply.kind != KIND_REPLY or reply.session_id != session_id:
-                        continue
-                    if reply.seq == seq and now <= deadline:
-                        rtts_ms.append((now - send_t) * 1000.0)
-                        timely += 1
-                        matched = True
-                        break
-                    late_ignored += 1
-
-                if not matched and interval_s > 0.0 and seq + 1 < spec.probe_count:
-                    time.sleep(min(interval_s, 0.05))
-
-        elapsed_s = time.monotonic() - start_all
-        sent = spec.probe_count
-        unsuccessful = max(0, sent - timely)
-        loss_pct = (unsuccessful / sent) * 100.0 if sent > 0 else 0.0
-        rtt_min = min(rtts_ms) if rtts_ms else None
-        rtt_avg = (sum(rtts_ms) / len(rtts_ms)) if rtts_ms else None
-        rtt_max = max(rtts_ms) if rtts_ms else None
-        jitter = _compute_jitter_ms(rtts_ms)
-
-        # Drain server's trailing TEST_RESULT if present on control channel.
-        sock.settimeout(1.0)
-        try:
-            self._codec.recv_message(sock)
-        except (OSError, ValueError):
-            pass
-
-        return MeasurementRecord(
-            run_id=spec.run_id,
-            repeat_idx=spec.repeat_idx,
-            server_id=self._endpoint.server_id,
-            kind=TestKind.UDP.value,
-            ok=True,
-            bytes_transferred=sent * 26,
-            elapsed_s=elapsed_s,
-            throughput_mbps=0.0,
-            probes_sent=sent,
-            timely_replies=timely,
-            unsuccessful_probes=unsuccessful,
-            late_replies_ignored=late_ignored,
-            loss_pct=loss_pct if not math.isnan(loss_pct) else None,
-            rtt_min_ms=rtt_min,
-            rtt_avg_ms=rtt_avg,
-            rtt_max_ms=rtt_max,
-            jitter_ms=jitter,
-            seed=spec.seed,
-            drop_prob=spec.drop_prob,
-            delay_ms=spec.delay_ms,
+        return replace(
+            _base_record(spec, ok=confirmed),
+            bytes_transferred=stats.sent * (HEADER_STRUCT.size + len(PROBE_ECHO)),
+            elapsed_s=stats.elapsed_s,
+            probes_sent=stats.sent,
+            timely_replies=stats.timely,
+            unsuccessful_probes=stats.unsuccessful,
+            late_replies_ignored=stats.late_replies_ignored,
+            loss_pct=stats.loss_pct,
+            rtt_min_ms=stats.rtt_min_ms,
+            rtt_avg_ms=stats.rtt_avg_ms,
+            rtt_max_ms=stats.rtt_max_ms,
+            jitter_ms=stats.jitter_ms,
+            error=None if confirmed else "server connection lost during the UDP test",
         )

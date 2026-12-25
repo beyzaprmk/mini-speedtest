@@ -49,7 +49,13 @@ Client                    Measurement Server (TCP)
   |<-- TEST_RESULT(ok,Mbps,N) ----|
   |                               |
   |--- SESSION_CLOSE ------------>|
+```
 
+## TCP Measurement & Failure Rules
+
+- **Receiver measures:** the client's timing is used for `DOWNLOAD`; for `UPLOAD` the client reports the byte count, duration and throughput from the server's `TEST_RESULT`.
+- **Failed `DOWNLOAD`:** the server closes the connection without a `TEST_RESULT`, because the client would count that frame as payload. The client sees a premature EOF and marks the transfer as failed.
+- **Failed `UPLOAD`:** the server sends `TEST_RESULT` with `ok=false` if it still can, then closes the connection, because leftover payload could be mistaken for frames.
 
 ## UDP Probe / Reply Timing & Semantics
 
@@ -57,6 +63,9 @@ Client                    Measurement Server (TCP)
 - **Deadline rule:** For each outgoing probe `seq`, the client records `send_t = time.monotonic()` and computes `deadline = send_t + probe_timeout_ms / 1000.0`.
 - **Non-extending receive loop:** `recvfrom` timeouts are clamped to `max(0.0, deadline - time.monotonic())`. Late replies (`now > deadline`) or mismatched sequence/session packets are **not** counted as timely replies and **do not** extend `deadline`.
 - **Server-side impairment:** `LossDelayPolicy` drops packets with probability `drop_prob` (`[0.0, 100.0]`) and schedules delayed replies asynchronously via non-blocking timers (`delay_ms`, clamped/cancelled on shutdown).
+- **Impairment parameters:** `drop_prob`, `delay_ms` and `seed` in `TEST_REQUEST` are optional (`null` or absent). An omitted value falls back to the server's `--drop-prob`, `--delay-ms` and `--seed`. Each UDP test has its own random generator, so a seed reproduces the loss pattern of the whole test. Client-requested delays are capped at 5000 ms.
+- **End of a UDP test:** the server keeps the session open until all `probe_count` probes have arrived, the client sends its next control message, or `probe_count * (probe_timeout_ms + probe_interval_ms)` plus the control timeout has passed. It then sends `TEST_RESULT` with `probes_received`. RTT and loss are measured only by the client. If no `TEST_RESULT` arrives, the client marks the test as failed.
+- **Malformed datagrams** (too short, unknown `kind`, non-ASCII `session_id`) and probes for unknown sessions are ignored.
 - **Derived metrics:** `loss_pct = (unsuccessful_probes / probes_sent) * 100.0`, RTT min/avg/max in milliseconds, and consecutive-sample mean absolute jitter (`|RTT[i] - RTT[i-1]|`).
 
 ## Two-Host Lab Runbook (`configs/lab_two_host.json`)

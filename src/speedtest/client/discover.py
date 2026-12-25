@@ -51,7 +51,7 @@ class DiscoveryClient:
                 sock.settimeout(self.timeout_s)
                 codec.send_message(sock, DiscoverMessage(request_id=req_id))
                 resp = codec.recv_message(sock)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise DiscoveryError(f"Failed to query Directory {self.directory_addr}: {exc}") from exc
 
         if isinstance(resp, ErrorMessage):

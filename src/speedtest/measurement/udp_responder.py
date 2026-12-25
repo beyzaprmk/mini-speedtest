@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import random
 import socket
 import threading
@@ -7,6 +8,7 @@ from typing import Callable
 
 from speedtest.measurement.sessions import SessionStore
 
+logger = logging.getLogger(__name__)
 MAX_DELAY_MS = 60_000.0
 
 
@@ -26,6 +28,26 @@ class LossDelayPolicy:
         self.delay_ms = float(delay_ms)
         self._rng = random.Random(seed)
         self._lock = threading.Lock()
+
+    def derive(
+        self,
+        drop_prob: float | None = None,
+        delay_ms: float | None = None,
+        seed: int | None = None,
+    ) -> LossDelayPolicy:
+        """Policy for one UDP test; omitted values fall back to this policy.
+
+        The result owns its random generator, so a seed reproduces the drop
+        pattern of the whole test and concurrent tests do not disturb it.
+        """
+        if seed is None:
+            with self._lock:
+                seed = self._rng.getrandbits(64)
+        return LossDelayPolicy(
+            drop_prob=self.drop_prob if drop_prob is None else drop_prob,
+            delay_ms=self.delay_ms if delay_ms is None else delay_ms,
+            seed=seed,
+        )
 
     def should_drop(self) -> bool:
         if self.drop_prob <= 0.0:
@@ -90,6 +112,17 @@ class UdpResponder:
         except OSError:
             pass
 
+    def _schedule_reply(self, payload: bytes, addr: tuple[str, int], delay_s: float) -> None:
+        # Separate scope per reply: each timer must keep its own payload and address.
+        def _fire() -> None:
+            self._send_reply(payload, addr, timer)
+
+        timer = threading.Timer(delay_s, _fire)
+        timer.daemon = True
+        with self._timers_lock:
+            self._timers.add(timer)
+        timer.start()
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -97,43 +130,33 @@ class UdpResponder:
             except socket.timeout:
                 continue
             except OSError:
-                break
-
-            parsed = self._unpack_probe(data)
-            if parsed is None:
-                continue
-            session_id, seq, echo = parsed
-
-            session = self._sessions.get(session_id)
-            if session is None or not session.udp_active:
-                continue
-            if not self._sessions.record_udp_probe(session_id):
+                if self._stop.is_set() or self._sock.fileno() == -1:
+                    break
+                # e.g. Windows reports an earlier ICMP "port unreachable" here.
                 continue
 
-            effective_policy = self._policy
-            if session.udp_drop_prob is not None or session.udp_delay_ms is not None:
-                drop = self._policy.drop_prob if session.udp_drop_prob is None else session.udp_drop_prob
-                delay = self._policy.delay_ms if session.udp_delay_ms is None else session.udp_delay_ms
-                seed = session.udp_seed if session.udp_seed is not None else None
-                effective_policy = LossDelayPolicy(drop_prob=drop, delay_ms=delay, seed=seed)
+            try:
+                self._handle_datagram(data, addr)
+            except Exception:
+                # One bad datagram must never stop UDP service for everyone.
+                logger.exception("Failed to process UDP datagram from %s", addr)
 
-            if effective_policy.should_drop():
-                continue
+    def _handle_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
+        parsed = self._unpack_probe(data)
+        if parsed is None:
+            return
+        session_id, seq, echo = parsed
 
-            reply = self._pack_reply(session_id, seq, echo)
-            delay_s = effective_policy.delay_ms / 1000.0
-            if delay_s <= 0.0:
-                self._send_reply(reply, addr, None)
-                continue
+        session = self._sessions.get(session_id)
+        if session is None or not self._sessions.record_udp_probe(session_id):
+            return
 
-            holder: list[threading.Timer] = []
+        policy = session.udp_policy if session.udp_policy is not None else self._policy
+        if policy.should_drop():
+            return
 
-            def _fire() -> None:
-                self._send_reply(reply, addr, holder[0] if holder else None)
-
-            timer = threading.Timer(delay_s, _fire)
-            holder.append(timer)
-            timer.daemon = True
-            with self._timers_lock:
-                self._timers.add(timer)
-            timer.start()
+        reply = self._pack_reply(session_id, seq, echo)
+        if policy.delay_ms <= 0.0:
+            self._send_reply(reply, addr, None)
+        else:
+            self._schedule_reply(reply, addr, policy.delay_ms / 1000.0)

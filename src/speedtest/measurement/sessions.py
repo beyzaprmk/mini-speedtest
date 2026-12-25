@@ -3,7 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import threading
 import time
+from typing import TYPE_CHECKING
 import uuid
+
+if TYPE_CHECKING:
+    from speedtest.measurement.udp_responder import LossDelayPolicy
 
 
 @dataclass(slots=True)
@@ -15,10 +19,7 @@ class Session:
     udp_active: bool = False
     udp_expected_probes: int = 0
     udp_received_probes: int = 0
-    udp_drop_prob: float | None = None
-    udp_delay_ms: float | None = None
-    udp_seed: int | None = None
-
+    udp_policy: LossDelayPolicy | None = None
 
     def touch(self) -> None:
         self.last_seen = time.monotonic()
@@ -52,10 +53,7 @@ class SessionStore:
         self,
         session_id: str,
         expected_probes: int,
-        *,
-        drop_prob: float | None = None,
-        delay_ms: float | None = None,
-        seed: int | None = None,
+        policy: LossDelayPolicy | None = None,
     ) -> bool:
         with self._lock:
             s = self._sessions.get(session_id)
@@ -64,12 +62,9 @@ class SessionStore:
             s.udp_active = True
             s.udp_expected_probes = expected_probes
             s.udp_received_probes = 0
-            s.udp_drop_prob = drop_prob
-            s.udp_delay_ms = delay_ms
-            s.udp_seed = seed
+            s.udp_policy = policy
             s.touch()
             return True
-
 
     def record_udp_probe(self, session_id: str) -> bool:
         with self._lock:

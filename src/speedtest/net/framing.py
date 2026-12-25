@@ -45,8 +45,9 @@ def recv_exact(sock: socket.socket, length: int) -> bytes:
 def write_frame(sock: socket.socket, payload: bytes) -> None:
     if len(payload) > MAX_FRAME_BYTES:
         raise FrameTooLargeError(f"frame size {len(payload)} exceeds {MAX_FRAME_BYTES}")
-    send_all(sock, LEN_STRUCT.pack(len(payload)))
-    send_all(sock, payload)
+    # Header and body go out in one write: two small writes would trigger the
+    # Nagle/delayed-ACK stall (~40 ms) and distort upload timing.
+    send_all(sock, LEN_STRUCT.pack(len(payload)) + payload)
 
 
 def read_frame(sock: socket.socket) -> bytes:

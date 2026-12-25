@@ -303,8 +303,9 @@ class TestRequestMessage:
     probe_count: int = 0
     probe_timeout_ms: int = 500
     probe_interval_ms: int = 0
-    drop_prob: float = 0.0
-    delay_ms: float = 0.0
+    # None means "use the value the server was started with".
+    drop_prob: float | None = None
+    delay_ms: float | None = None
     seed: int | None = None
     version: int = PROTOCOL_VERSION
     msg_type: Literal[MessageType.TEST_REQUEST] = field(default=MessageType.TEST_REQUEST, init=False)
@@ -318,8 +319,12 @@ class TestRequestMessage:
         probe_count = _require_int(self.probe_count, "probe_count", min_val=0)
         timeout_ms = _require_int(self.probe_timeout_ms, "probe_timeout_ms", min_val=1, max_val=60_000)
         interval_ms = _require_int(self.probe_interval_ms, "probe_interval_ms", min_val=0, max_val=60_000)
-        drop_prob = _require_finite_number(self.drop_prob, "drop_prob", min_val=0.0, max_val=100.0)
-        delay_ms = _require_finite_number(self.delay_ms, "delay_ms", min_val=0.0, max_val=60_000.0)
+        drop_prob = self.drop_prob
+        if drop_prob is not None:
+            drop_prob = _require_finite_number(drop_prob, "drop_prob", min_val=0.0, max_val=100.0)
+        delay_ms = self.delay_ms
+        if delay_ms is not None:
+            delay_ms = _require_finite_number(delay_ms, "delay_ms", min_val=0.0, max_val=60_000.0)
         if kind in (TestKind.UPLOAD, TestKind.DOWNLOAD) and payload_bytes <= 0:
             raise ProtocolValidationError("payload_bytes must be > 0 for TCP tests")
         if kind == TestKind.UDP and probe_count <= 0:
@@ -385,6 +390,7 @@ class TestResultMessage:
     probes_sent: int = 0
     timely_replies: int = 0
     unsuccessful_probes: int = 0
+    probes_received: int = 0
     loss_pct: float | None = None
     rtt_min_ms: float | None = None
     rtt_avg_ms: float | None = None
@@ -406,6 +412,7 @@ class TestResultMessage:
         object.__setattr__(self, "probes_sent", _require_int(self.probes_sent, "probes_sent", min_val=0))
         object.__setattr__(self, "timely_replies", _require_int(self.timely_replies, "timely_replies", min_val=0))
         object.__setattr__(self, "unsuccessful_probes", _require_int(self.unsuccessful_probes, "unsuccessful_probes", min_val=0))
+        object.__setattr__(self, "probes_received", _require_int(self.probes_received, "probes_received", min_val=0))
         if self.loss_pct is not None:
             _require_finite_number(self.loss_pct, "loss_pct", min_val=0.0, max_val=100.0)
         for metric_name in ("rtt_min_ms", "rtt_avg_ms", "rtt_max_ms"):
@@ -425,6 +432,7 @@ class TestResultMessage:
             "probes_sent": self.probes_sent,
             "timely_replies": self.timely_replies,
             "unsuccessful_probes": self.unsuccessful_probes,
+            "probes_received": self.probes_received,
             "loss_pct": self.loss_pct,
             "rtt_min_ms": self.rtt_min_ms,
             "rtt_avg_ms": self.rtt_avg_ms,

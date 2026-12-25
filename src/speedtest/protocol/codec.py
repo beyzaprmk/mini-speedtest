@@ -133,8 +133,8 @@ def _decode_test_request(request_id: str, version: int, payload: dict[str, Any])
         probe_count=payload.get("probe_count", 0),
         probe_timeout_ms=payload.get("probe_timeout_ms", 500),
         probe_interval_ms=payload.get("probe_interval_ms", 0),
-        drop_prob=payload.get("drop_prob", 0.0),
-        delay_ms=payload.get("delay_ms", 0.0),
+        drop_prob=payload.get("drop_prob"),
+        delay_ms=payload.get("delay_ms"),
         seed=payload.get("seed"),
     )
 
@@ -170,6 +170,7 @@ def _decode_test_result(request_id: str, version: int, payload: dict[str, Any]) 
         probes_sent=payload.get("probes_sent", 0),
         timely_replies=payload.get("timely_replies", 0),
         unsuccessful_probes=payload.get("unsuccessful_probes", 0),
+        probes_received=payload.get("probes_received", 0),
         loss_pct=payload.get("loss_pct"),
         rtt_min_ms=payload.get("rtt_min_ms"),
         rtt_avg_ms=payload.get("rtt_avg_ms"),

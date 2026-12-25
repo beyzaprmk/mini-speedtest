@@ -20,6 +20,24 @@ from speedtest.protocol.udp_packet import KIND_PROBE, KIND_REPLY, UdpPacket
 logger = logging.getLogger(__name__)
 
 
+def _resolve_advertise_host(host: str, directory_addr: tuple[str, int] | None) -> str:
+    """Address clients should use when bound to all interfaces.
+
+    Connecting a UDP socket sends no traffic; it only makes the OS choose the
+    local address it would use to reach the Directory Server.
+    """
+    if host != "0.0.0.0":
+        return host
+    if directory_addr is not None:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect(directory_addr)
+                return str(probe.getsockname()[0])
+        except OSError as exc:
+            logger.warning("Could not determine a local address for %s: %s", directory_addr, exc)
+    return "127.0.0.1"
+
+
 def _unpack_probe(data: bytes) -> tuple[str, int, bytes] | None:
     pkt = UdpPacket.unpack(data)
     if pkt is None or pkt.kind != KIND_PROBE or not pkt.session_id:
@@ -51,7 +69,7 @@ class MeasurementServer:
         self._tcp_port = tcp_port
         self._udp_port = udp_port
         self._server_id = server_id
-        self._advertise_host = advertise_host or ("127.0.0.1" if host == "0.0.0.0" else host)
+        self._advertise_host = advertise_host or _resolve_advertise_host(host, directory_addr)
         self._directory_addr = directory_addr
         self._max_workers = max_workers
         self._timeouts = timeouts if timeouts is not None else TimeoutConfig()
@@ -99,6 +117,8 @@ class MeasurementServer:
             udp_port=actual_udp,
             control_timeout_s=self._timeouts.control_s,
             transfer_timeout_s=self._timeouts.transfer_s,
+            loss_policy=self._loss_policy,
+            stop_event=self._stop_event,
         )
 
         self._responder = UdpResponder(
@@ -126,6 +146,12 @@ class MeasurementServer:
                 codec=self._codec,
                 timeout_s=self._timeouts.control_s,
             )
+            if self._host == "0.0.0.0" and self._advertise_host.startswith("127."):
+                logger.warning(
+                    "Advertising %s: clients on other machines cannot reach this server. "
+                    "Pass --advertise-host with this machine's network address.",
+                    self._advertise_host,
+                )
             self._registrar.register()
 
         logger.info("Measurement Server listening TCP=%s:%d UDP=%s:%d", self._host, actual_tcp, self._host, actual_udp)
@@ -141,6 +167,7 @@ class MeasurementServer:
                     if self._stop_event.is_set():
                         break
                     raise
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 pool.submit(handler.handle_connection, conn, addr)
         finally:
             self._stop_event.set()
@@ -173,7 +200,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tcp-port", type=int, default=6000)
     parser.add_argument("--udp-port", type=int, default=6001)
     parser.add_argument("--server-id", default="meas-1")
-    parser.add_argument("--advertise-host", default=None)
+    parser.add_argument(
+        "--advertise-host",
+        default=None,
+        help="Address registered for clients (default: detected from the route to the directory)",
+    )
     parser.add_argument("--directory-host", default=None)
     parser.add_argument("--directory-port", type=int, default=5000)
     parser.add_argument("--workers", type=int, default=32)
